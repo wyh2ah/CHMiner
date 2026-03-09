@@ -1,10 +1,15 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -17,18 +22,22 @@ namespace CHMiner
         private string ExePath => Path.Combine(_baseDir, "xmrig-windows.exe");
         private string ConfigPath => Path.Combine(_baseDir, "config.json");
 
+        private readonly int _logicalProcessorCount;
+        private readonly List<ToggleButton> _cpuToggleButtons = new();
+
         public MainWindow()
         {
             InitializeComponent();
+            _logicalProcessorCount = Environment.ProcessorCount;
             EnsureFilesExist();
         }
 
         private void EnsureFilesExist()
         {
             if (!File.Exists(ExePath))
-                MessageBox.Show($"未找到 {ExePath}");
+                MessageBox.Show($"Not found: {ExePath}");
             if (!File.Exists(ConfigPath))
-                MessageBox.Show($"未找到 {ConfigPath}");
+                MessageBox.Show($"Not found: {ConfigPath}");
         }
 
         private async void StartStopButton_Click(object sender, RoutedEventArgs e)
@@ -43,7 +52,7 @@ namespace CHMiner
         {
             if (!File.Exists(ExePath) || !File.Exists(ConfigPath))
             {
-                MessageBox.Show("xmrig-windows.exe 或 config.json 不存在");
+                MessageBox.Show("xmrig-windows.exe or config.json not found");
                 return;
             }
 
@@ -68,10 +77,10 @@ namespace CHMiner
             {
                 Dispatcher.Invoke(() =>
                 {
-                    StartStopButton.Content = "开始挖矿";
+                    StartStopButton.Content = "▶  Start Mining";
                     StartStopButton.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#00C805"));
                     StartStopButton.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#08120A"));
-                    AppendLog(">>> 进程已退出");
+                    AppendLog(">>> Process exited");
                 });
             };
 
@@ -80,14 +89,14 @@ namespace CHMiner
                 _minerProcess.Start();
                 _minerProcess.BeginOutputReadLine();
                 _minerProcess.BeginErrorReadLine();
-                StartStopButton.Content = "停止挖矿";
+                StartStopButton.Content = "■  Stop Mining";
                 StartStopButton.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FF5C5C"));
                 StartStopButton.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#FFFFFF"));
-                AppendLog(">>> 挖矿已启动");
+                AppendLog(">>> Mining started");
             }
             catch (Exception ex)
             {
-                MessageBox.Show("启动失败: " + ex.Message);
+                MessageBox.Show("Failed to start: " + ex.Message);
             }
 
             await System.Threading.Tasks.Task.CompletedTask;
@@ -102,14 +111,14 @@ namespace CHMiner
                     _minerProcess.Kill(true);
                     _minerProcess.WaitForExit(3000);
                 }
-                StartStopButton.Content = "开始挖矿";
+                StartStopButton.Content = "▶  Start Mining";
                 StartStopButton.Background = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#00C805"));
                 StartStopButton.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString("#08120A"));
-                AppendLog(">>> 挖矿已停止");
+                AppendLog(">>> Mining stopped");
             }
             catch (Exception ex)
             {
-                MessageBox.Show("停止失败: " + ex.Message);
+                MessageBox.Show("Failed to stop: " + ex.Message);
             }
         }
 
@@ -136,7 +145,7 @@ namespace CHMiner
             if (lower.Contains("accepted"))
                 LastAcceptText.Text = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
 
-            // 优先解析 xmrig 的 speed 10s/60s/15m 行，取 10s 算力
+            // Parse xmrig speed 10s/60s/15m line
             var speedMatch = Regex.Match(
                 line,
                 @"speed\s+10s/60s/15m\s+([0-9]+(?:\.[0-9]+)?)\s+([0-9]+(?:\.[0-9]+)?|n/a)\s+([0-9]+(?:\.[0-9]+)?|n/a)\s+(H/s|KH/s|MH/s|GH/s)",
@@ -144,11 +153,14 @@ namespace CHMiner
 
             if (speedMatch.Success)
             {
-                HashrateText.Text = $"{speedMatch.Groups[1].Value} {speedMatch.Groups[4].Value}";
+                var unit = speedMatch.Groups[4].Value;
+                HashrateText.Text = $"{speedMatch.Groups[1].Value} {unit}";
+                Hashrate60sText.Text = speedMatch.Groups[2].Value == "n/a" ? "--" : $"{speedMatch.Groups[2].Value} {unit}";
+                Hashrate15mText.Text = speedMatch.Groups[3].Value == "n/a" ? "--" : $"{speedMatch.Groups[3].Value} {unit}";
                 return;
             }
 
-            // 兼容某些其他格式的 speed 10s 输出
+            // Fallback for other speed formats
             var speed10sMatch = Regex.Match(
                 line,
                 @"10s/60s/15m\s+([0-9]+(?:\.[0-9]+)?)",
@@ -163,9 +175,165 @@ namespace CHMiner
 
         private void SettingsButton_Click(object sender, RoutedEventArgs e)
         {
-            var win = new SettingsWindow(ConfigPath) { Owner = this };
-            win.ShowDialog();
+            LoadConfig();
+            MainPanel.Visibility = Visibility.Collapsed;
+            SettingsPanel.Visibility = Visibility.Visible;
         }
+
+        private void BackToMain_Click(object sender, RoutedEventArgs e)
+        {
+            SaveStatusText.Visibility = Visibility.Collapsed;
+            SettingsPanel.Visibility = Visibility.Collapsed;
+            MainPanel.Visibility = Visibility.Visible;
+        }
+
+        #region 设置相关方法
+
+        private void LoadConfig()
+        {
+            try
+            {
+                if (!File.Exists(ConfigPath))
+                {
+                    MessageBox.Show("config.json not found");
+                    return;
+                }
+
+                var json = File.ReadAllText(ConfigPath);
+                var root = JsonNode.Parse(json)?.AsObject();
+                if (root == null)
+                {
+                    MessageBox.Show("Failed to parse config.json");
+                    return;
+                }
+
+                var pools = root["pools"]?.AsArray();
+                WalletTextBox.Text = pools?[0]?["user"]?.ToString() ?? "";
+                WorkerTextBox.Text = root["user-agent"]?.ToString() ?? root["rig-id"]?.ToString() ?? "";
+                PoolTextBox.Text = pools?[0]?["url"]?.ToString() ?? "";
+
+                var enabledThreads = ReadRxArray(root);
+                BuildCpuCheckboxes(enabledThreads);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Failed to load config: " + ex.Message);
+            }
+        }
+
+        private HashSet<int> ReadRxArray(JsonObject root)
+        {
+            var result = new HashSet<int>();
+
+            try
+            {
+                var cpuObj = root["cpu"] as JsonObject;
+                var rxNode = cpuObj?["rx"] as JsonArray;
+
+                if (rxNode != null)
+                {
+                    foreach (var item in rxNode)
+                    {
+                        if (item == null) continue;
+                        if (int.TryParse(item.ToString(), out int idx))
+                            result.Add(idx);
+                    }
+                }
+            }
+            catch
+            {
+            }
+
+            return result;
+        }
+
+        private void BuildCpuCheckboxes(HashSet<int> enabledThreads)
+        {
+            CpuThreadWrapPanel.Items.Clear();
+            _cpuToggleButtons.Clear();
+
+            for (int i = 0; i < _logicalProcessorCount; i++)
+            {
+                var toggleButton = new ToggleButton
+                {
+                    Content = $"Thread {i}",
+                    Tag = i,
+                    IsChecked = enabledThreads.Contains(i),
+                    Style = (Style)FindResource("ThreadToggleButton"),
+                    Margin = new Thickness(4)
+                };
+
+                _cpuToggleButtons.Add(toggleButton);
+                CpuThreadWrapPanel.Items.Add(toggleButton);
+            }
+        }
+
+        private void SelectAllButton_Click(object sender, RoutedEventArgs e)
+        {
+            bool isSelectAll = SelectAllButton.IsChecked == true;
+
+            foreach (var tb in _cpuToggleButtons)
+                tb.IsChecked = isSelectAll;
+        }
+
+        private void Save_Click(object sender, RoutedEventArgs e)
+        {
+            try
+            {
+                if (!File.Exists(ConfigPath))
+                {
+                    MessageBox.Show("config.json not found");
+                    return;
+                }
+
+                var json = File.ReadAllText(ConfigPath);
+                var root = JsonNode.Parse(json)?.AsObject();
+                if (root == null)
+                {
+                    MessageBox.Show("Failed to parse config.json");
+                    return;
+                }
+
+                var pools = root["pools"]?.AsArray();
+                if (pools != null && pools.Count > 0)
+                {
+                    pools[0]!["user"] = WalletTextBox.Text.Trim();
+                    pools[0]!["url"] = PoolTextBox.Text.Trim();
+                }
+
+                root["rig-id"] = WorkerTextBox.Text.Trim();
+                root["user-agent"] = WorkerTextBox.Text.Trim();
+
+                var selectedThreads = _cpuToggleButtons
+                    .Where(tb => tb.IsChecked == true)
+                    .Select(tb => (int)tb.Tag)
+                    .OrderBy(x => x)
+                    .ToList();
+
+                var cpuObj = root["cpu"] as JsonObject;
+                if (cpuObj == null)
+                {
+                    cpuObj = new JsonObject();
+                    root["cpu"] = cpuObj;
+                }
+
+                cpuObj["rx"] = new JsonArray(selectedThreads.Select(i => (JsonNode)i).ToArray());
+
+                File.WriteAllText(ConfigPath, root.ToJsonString(new JsonSerializerOptions
+                {
+                    WriteIndented = true
+                }));
+
+                SaveStatusText.Text = "Saved successfully. Changes will take effect next time you start mining.";
+                SaveStatusText.Visibility = Visibility.Visible;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Failed to save: " + ex.Message);
+            }
+        }
+
+        #endregion
 
         protected override void OnClosed(EventArgs e)
         {
